@@ -21,7 +21,7 @@
   "interface": {
     "displayName": "甄云盘古工具集",
     "shortDescription": "盘古事实查询与 SRM 脚本/配置平台工具",
-    "longDescription": "整合甄云 SRM 需求交付、排障、Marmot 脚本审查、SQL、Archery、GitLab、猪齿鱼等 Skills，并明确分工：盘古 MCP 负责发现、日志、数据和代码取证，Script Platform MCP 负责按需求号发现历史资产、脚本与配置当前态、DEV 调试，以及两阶段人工确认后的安全 CRUD、动作、保存和部署。",
+    "longDescription": "整合甄云 SRM 需求交付、排障、Marmot 脚本审查、SQL、Archery、GitLab、猪齿鱼等 Skills，并明确分工：盘古 MCP 负责发现、日志、数据和代码取证，Script Platform MCP 负责按需求号发现历史资产、脚本与配置当前态、DEV 调试，以及版本保护的一键脚本部署与受控平台写入。",
     "developerName": "Zhenyun Engineering",
     "category": "Developer Tools",
     "capabilities": [
