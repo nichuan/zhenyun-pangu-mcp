@@ -28,7 +28,7 @@ import re
 import tempfile
 import time
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import requests
 from cryptography.hazmat.backends import default_backend
@@ -164,14 +164,42 @@ def _login() -> str:
             )
 
         # Step4: 跟随重定向链,提取 access_token
-        cur = location
+        cur = urljoin(f"{BASE_URL}/", location)
+        redirect_status = r3.status_code
         for _ in range(6):
             m = re.search(r"access_token=([^&#]+)", cur)
             if m:
                 return m.group(1)
-            cur = cur if cur.startswith("http") else f"{BASE_URL}{cur}"
+
+            target = urlsplit(cur)
+            base = urlsplit(BASE_URL)
+            login_path = f"{base.path.rstrip('/')}/oauth/choerodon/login"
+            if (
+                target.scheme == base.scheme
+                and target.netloc.lower() == base.netloc.lower()
+                and target.path.rstrip("/") == login_path
+            ):
+                login_type = parse_qs(target.query).get("type", [""])[0]
+                login_modes = {"account": "账号密码", "sms": "短信验证码"}
+                mode_detail = (
+                    f"，登录模式为{login_modes[login_type]}"
+                    if login_type in login_modes
+                    else ""
+                )
+                raise ChoerodonError(
+                    "登录失败:猪齿鱼未完成登录并退回登录页"
+                    f"(HTTP {redirect_status}{mode_detail}),未签发 access_token;"
+                    "请核对凭据有效性和账号登录策略"
+                )
+
             r4 = s.get(cur, headers={"User-Agent": UA}, allow_redirects=False, timeout=30)
-            cur = r4.headers.get("Location") or ""
+            next_location = r4.headers.get("Location")
+            if not next_location:
+                raise ChoerodonError(
+                    f"登录失败:重定向链在 HTTP {r4.status_code} 结束,未返回 access_token"
+                )
+            cur = urljoin(cur, next_location)
+            redirect_status = r4.status_code
         raise ChoerodonError("登录失败:未能从重定向链中提取 access_token")
     except requests.RequestException as e:
         raise ChoerodonError(f"登录失败:网络错误 ({e})") from e
@@ -191,17 +219,17 @@ def _verify_token(token: str) -> bool:
 
 
 def get_access_token(force_refresh: bool = False) -> str:
-    """获取 token:优先复用缓存,仅当不存在/过期/校验失效时才重新登录。
+    """获取 token:复用有效期内的缓存,仅当缓存过期或 API 返回 401 时重新登录。
 
     缓存策略:
-      - 缓存文件存在且未超 TOKEN_TTL(8h) → 直接复用,不发起任何登录请求
+      - 缓存文件存在且未超 TOKEN_TTL(8h) → 直接复用,不发起登录或额外校验请求
       - 缓存不存在或已过期 → 走 _login()
       - 新登录拿到的 token 会做一次轻量连通性校验,确认可用后才写入缓存
-      - 运行时若服务端返回 401(被动失效),由 _request 清缓存并重登
+      - 运行时若服务端返回 401(被动失效),由 _request 清缓存并按请求安全性重登
     """
     if not force_refresh:
         cached = _load_cached_token()
-        if cached and _verify_token(cached):
+        if cached:
             return cached
     token = _login()
     if not _verify_token(token):
@@ -239,9 +267,12 @@ def _request(method: str, path: str, *, params: Optional[dict] = None,
             # 统一转成 ChoerodonError，让上层按可重试的外部依赖错误处理。
             raise ChoerodonError(f"API 请求网络错误 {method} {path}: {e}") from e
     resp = do(get_access_token())
-    if resp.status_code == 401 and retry_401:
+    if resp.status_code == 401:
         _clear_token_cache()
-        resp = do(get_access_token())
+        if retry_401:
+            resp = do(get_access_token())
+            if resp.status_code == 401:
+                _clear_token_cache()
     # 2xx 均视为成功:200 OK / 201 Created(POST 创建) / 204 No Content 等。
     # 注意:猪齿鱼创建类接口常返回 201,此前误把非 200 当失败,导致"实际成功却报错"。
     if not (200 <= resp.status_code < 300):
@@ -970,12 +1001,24 @@ def list_attachments(issue_id: str, project_id: str | None = None) -> list:
 
 def download_attachment(file_url: str) -> dict:
     """通过 hfle redirect-url 获取签名下载地址(返回 302 目标 URL 与文件名)。"""
+    def request_redirect(token: str):
+        path = (
+            f"/hfle/v1/files/redirect-url?bucketName=private&access_token={token}"
+            f"&url={requests.utils.quote(file_url)}"
+        )
+        return requests.get(
+            f"{BASE_URL}{path}",
+            headers=_headers(token), allow_redirects=False, timeout=30,
+        )
+
     token = get_access_token()
-    path = f"/hfle/v1/files/redirect-url?bucketName=private&access_token={token}&url={requests.utils.quote(file_url)}"
-    resp = requests.get(
-        f"{BASE_URL}{path}",
-        headers=_headers(token), allow_redirects=False, timeout=30,
-    )
+    resp = request_redirect(token)
+    if resp.status_code == 401:
+        _clear_token_cache()
+        token = get_access_token()
+        resp = request_redirect(token)
+        if resp.status_code == 401:
+            _clear_token_cache()
     if resp.status_code not in (200, 301, 302):
         raise ChoerodonError(f"附件 redirect 失败 {resp.status_code}")
     # 显式分支，避免原三元表达式的运算符优先级歧义：
